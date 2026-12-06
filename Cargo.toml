@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-anyhow = "1.0.100"
+anyhow = "1.0.105"
 bytes = "1.11.1"
 compio = { version = "0.17.0", features = ["macros", "runtime", "rustls", "tls", "time"] }
 futures = "0.3.32"
