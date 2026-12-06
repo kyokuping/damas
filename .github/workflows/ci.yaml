@@ -96,4 +96,4 @@ jobs:
           tool: cargo-audit
 
       - name: Run security audit
-        run: cargo audit
+        run: cargo-audit audit
