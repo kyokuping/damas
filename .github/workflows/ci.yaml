@@ -117,5 +117,5 @@ jobs:
       - name: Install & Check unused dependencies
 
         run: |
-          cargo install cargo-machete --version 0.9.1
+          cargo install --locked cargo-machete --version 0.9.1
           cargo-machete
