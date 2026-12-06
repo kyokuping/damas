@@ -150,6 +150,7 @@ impl ServerCertVerifier for NoVerifier {
         Ok(HandshakeSignatureValid::assertion())
     }
 
+    #[allow(deprecated)]
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         rustls::crypto::ring::default_provider()
             .signature_verification_algorithms
@@ -186,6 +187,7 @@ fn load_key(path: &str) -> TLSPrivateKey {
 }
 
 #[compio::test]
+#[allow(deprecated)]
 async fn test_tls_handshake_runtime() -> Result<(), anyhow::Error> {
     rustls::crypto::ring::default_provider()
         .install_default()
