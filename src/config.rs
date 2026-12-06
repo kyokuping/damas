@@ -1,4 +1,4 @@
-use anyhow::{Context, anyhow};
+use anyhow::Context;
 use knus::ast::{Literal, TypeName};
 use knus::decode::Kind;
 use knus::errors::{DecodeError, ExpectedType};
@@ -118,10 +118,8 @@ impl TryFrom<PathBuf> for TLSPrivateKey {
         let data =
             std::fs::read(&path).with_context(|| format!("couldn't find key file: {:?}", path))?;
 
-        let mut reader = &data[..];
-        let key = rustls_pemfile::private_key(&mut reader)
-            .with_context(|| format!("failed to parse PEM in {:?}", path))?
-            .ok_or_else(|| anyhow!("key file is empty: {:?}", path))?;
+        let key = PrivateKeyDer::from_pem_slice(&data)
+            .with_context(|| format!("failed to parse PEM in {:?}", path))?;
 
         Ok(TLSPrivateKey(key))
     }
@@ -287,6 +285,7 @@ impl From<CryptoType> for rustls::crypto::CryptoProvider {
             CryptoType::Ring => {
                 #[cfg(feature = "ring")]
                 {
+                    #[allow(deprecated)]
                     rustls::crypto::ring::default_provider()
                 }
                 #[cfg(not(feature = "ring"))]

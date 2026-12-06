@@ -84,6 +84,7 @@ xJmPLcfZPY5yCuRAv0hCxafa
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_server_config_from_temp_files() {
         let (cert, key) = mock_cert();
         let result =
