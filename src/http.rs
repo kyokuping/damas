@@ -1,7 +1,6 @@
 use crate::ServerContext;
 use crate::error::DamasError;
 use crate::response::{error_response, options_response};
-use compio::buf::buf_try;
 use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use http::Method;
 use miette::NamedSource;
@@ -13,7 +12,8 @@ pub async fn handle_request<T: AsyncRead + AsyncWrite>(
     let mut buffer = Vec::with_capacity(context.config.performance.connection_buffer_size);
 
     loop {
-        let (bytes_read, buf) = buf_try!(@try stream.append(buffer).await);
+        let compio::BufResult(result, buf) = stream.append(buffer).await;
+        let bytes_read = result.map_err(DamasError::Transport)?;
         buffer = buf;
         if bytes_read == 0 {
             tracing::info!("Connection closed by peer");
@@ -77,7 +77,11 @@ pub async fn handle_request<T: AsyncRead + AsyncWrite>(
     let result = async {
         let path_str = request.path.unwrap_or("/");
         if method == Method::OPTIONS && path_str == "*" {
-            buf_try!(@try stream.write_all(options_response()).await);
+            stream
+                .write_all(options_response())
+                .await
+                .0
+                .map_err(DamasError::Transport)?;
             return Ok(());
         }
         let (matched_handler, remaining_path) =
@@ -91,12 +95,17 @@ pub async fn handle_request<T: AsyncRead + AsyncWrite>(
     .await;
     match result {
         // HEAD responses never carry a body, errors included.
+        Err(error @ DamasError::Transport(_)) => return Err(error),
         Err(error) if method == Method::HEAD => {
             let response = error_response(&context.error_registry, &error, true).await;
-            buf_try!(@try stream.write_all(response).await);
+            stream
+                .write_all(response)
+                .await
+                .0
+                .map_err(DamasError::Transport)?;
         }
         other => other?,
     }
-    stream.shutdown().await?;
+    stream.shutdown().await.map_err(DamasError::Transport)?;
     Ok(())
 }

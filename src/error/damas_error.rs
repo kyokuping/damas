@@ -32,6 +32,9 @@ pub enum DamasError {
     #[diagnostic(code(damas::error::io), url(docsrs), help("An I/O error occurred."))]
     Io(std::io::Error), // 503
 
+    #[error("Transport error: {0}")]
+    Transport(std::io::Error),
+
     #[error("Configuration error: {0}")]
     #[diagnostic(
         code(damas::error::config),
@@ -71,7 +74,7 @@ impl DamasError {
             Self::NotFound(_) => 404,
             Self::MethodNotAllowed(_) => 405,
             Self::Internal(_) => 500,
-            Self::Io(_) => 503,
+            Self::Io(_) | Self::Transport(_) => 503,
             Self::RequestParse { .. } => 400,
         }
     }
@@ -109,7 +112,9 @@ impl DamasError {
             Self::NotFound(msg) => (StatusCode::NOT_FOUND, msg.clone()),
             Self::MethodNotAllowed(msg) => (StatusCode::METHOD_NOT_ALLOWED, msg.clone()),
             Self::Internal(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
-            Self::Io(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+            Self::Io(err) | Self::Transport(err) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+            }
             Self::RequestParse { .. } => {
                 (StatusCode::BAD_REQUEST, "Invalid HTTP Request".to_string())
             }
