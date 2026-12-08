@@ -52,6 +52,8 @@ fn test_sanitize_path_encoded() {
 struct RwMock {
     read_buf: &'static [u8],
     write_buf: Vec<u8>,
+    fail_shutdown: bool,
+    fail_write: bool,
 }
 
 impl RwMock {
@@ -59,6 +61,8 @@ impl RwMock {
         RwMock {
             read_buf: read_data,
             write_buf: Vec::new(),
+            fail_shutdown: false,
+            fail_write: false,
         }
     }
 }
@@ -75,6 +79,11 @@ impl AsyncRead for RwMock {
 
 impl AsyncWrite for RwMock {
     async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
+        if self.fail_write {
+            self.fail_write = false;
+            self.write_buf.extend_from_slice(b"HTTP/");
+            return BufResult(Err(std::io::Error::other("write failed")), buf);
+        }
         self.write_buf.write(buf).await
     }
 
@@ -83,6 +92,9 @@ impl AsyncWrite for RwMock {
     }
 
     async fn shutdown(&mut self) -> std::io::Result<()> {
+        if self.fail_shutdown {
+            return Err(std::io::Error::other("shutdown failed"));
+        }
         self.write_buf.shutdown().await
     }
 }
@@ -464,11 +476,7 @@ async fn fixture(autoindex: bool) -> Fixture {
 /// Bytes the server would put on the wire, mirroring `handle_connection`.
 async fn wire(f: &Fixture, raw: &'static [u8]) -> Vec<u8> {
     let mut stream = RwMock::new(raw);
-    if let Err(error) = handle_request(&mut stream, &f.context).await {
-        stream.write_buf = damas::response::error_response(&f.registry, &error, false)
-            .await
-            .to_vec();
-    }
+    damas::server::handle_connection(&mut stream, f.context.clone()).await;
     stream.write_buf
 }
 
@@ -617,4 +625,24 @@ async fn test_head_invalid_header_has_no_body() {
     let (headers, body) = split(&response);
     assert!(headers.starts_with("HTTP/1.1 400 Bad Request\r\n"));
     assert!(body.is_empty());
+}
+
+#[compio::test]
+async fn test_head_shutdown_failure_does_not_append_error() {
+    let f = fixture(false).await;
+    let raw = b"HEAD /file.txt HTTP/1.1\r\n\r\n";
+    let expected = wire(&f, raw).await;
+    let mut stream = RwMock::new(raw);
+    stream.fail_shutdown = true;
+    damas::server::handle_connection(&mut stream, f.context.clone()).await;
+    assert_eq!(stream.write_buf, expected);
+}
+
+#[compio::test]
+async fn test_head_partial_write_failure_does_not_append_error() {
+    let f = fixture(false).await;
+    let mut stream = RwMock::new(b"HEAD /file.txt HTTP/1.1\r\n\r\n");
+    stream.fail_write = true;
+    damas::server::handle_connection(&mut stream, f.context.clone()).await;
+    assert_eq!(stream.write_buf, b"HTTP/");
 }

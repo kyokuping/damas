@@ -86,7 +86,7 @@ impl Server {
 
         loop {
             match listener.accept().await {
-                Ok((tcp_stream, address)) => {
+                Ok((mut tcp_stream, address)) => {
                     tracing::info!("Accepted connection from {}", address);
                     let ctx = context.clone();
                     let span = info_span!(
@@ -100,15 +100,19 @@ impl Server {
                     spawn(async move {
                         match acceptor {
                             Some(acceptor) => match acceptor.accept(tcp_stream).await {
-                                Ok(tls_stream) => {
-                                    handle_connection(tls_stream, ctx).instrument(span).await;
+                                Ok(mut tls_stream) => {
+                                    handle_connection(&mut tls_stream, ctx)
+                                        .instrument(span)
+                                        .await;
                                 }
                                 Err(e) => {
                                     tracing::error!("TLS accept error: {}", e);
                                 }
                             },
                             None => {
-                                handle_connection(tcp_stream, ctx).instrument(span).await;
+                                handle_connection(&mut tcp_stream, ctx)
+                                    .instrument(span)
+                                    .await;
                             }
                         };
                     })
@@ -121,8 +125,8 @@ impl Server {
         }
     }
 }
-async fn handle_connection<T: AsyncRead + AsyncWrite>(mut stream: T, context: ServerContext) {
-    if let Err(e) = handle_request(&mut stream, &context)
+pub async fn handle_connection<T: AsyncRead + AsyncWrite>(stream: &mut T, context: ServerContext) {
+    if let Err(e) = handle_request(stream, &context)
         .instrument(Span::current())
         .await
     {
