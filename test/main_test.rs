@@ -609,3 +609,12 @@ async fn test_allow_only_on_405() {
     let not_found = wire(&f, b"GET /missing HTTP/1.1\r\n\r\n").await;
     assert!(!String::from_utf8_lossy(&not_found).contains("Allow:"));
 }
+
+#[compio::test]
+async fn test_head_invalid_header_has_no_body() {
+    let f = fixture(false).await;
+    let response = wire(&f, b"HEAD /file.txt HTTP/1.1\r\nBad Header: x\r\n\r\n").await;
+    let (headers, body) = split(&response);
+    assert!(headers.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+    assert!(body.is_empty());
+}

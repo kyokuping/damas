@@ -55,6 +55,7 @@ pub enum DamasError {
         help("The server could not parse the incoming request.")
     )]
     RequestParse {
+        head_only: bool,
         #[source_code]
         src: NamedSource<String>,
         #[label("parsing failed here")]
@@ -92,6 +93,7 @@ impl DamasError {
             Some(b) => {
                 let request_str = String::from_utf8_lossy(b).to_string();
                 DamasError::RequestParse {
+                    head_only: false,
                     src: NamedSource::new("HTTP Request", request_str.clone()),
                     span: (0, request_str.len()).into(),
                 }

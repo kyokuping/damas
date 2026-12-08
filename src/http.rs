@@ -36,6 +36,7 @@ pub async fn handle_request<T: AsyncRead + AsyncWrite>(
             Err(_e) => {
                 let request_str = String::from_utf8_lossy(&buffer);
                 return Err(DamasError::RequestParse {
+                    head_only: request.method == Some("HEAD"),
                     src: NamedSource::new("request", request_str.to_string()),
                     span: (0, request_str.len()).into(),
                 });

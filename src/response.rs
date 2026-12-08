@@ -75,6 +75,14 @@ pub async fn error_response(
     error: &crate::error::DamasError,
     head_only: bool,
 ) -> Bytes {
+    let head_only = head_only
+        || matches!(
+            error,
+            crate::error::DamasError::RequestParse {
+                head_only: true,
+                ..
+            }
+        );
     let status = error.status_code();
     let body = registry.resolve(status).await;
     let mime = "text/html; charset=utf-8";
