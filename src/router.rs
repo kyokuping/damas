@@ -2,11 +2,12 @@ use crate::Config;
 use crate::ServerContext;
 use crate::config::LocationConfigType;
 use crate::error::DamasError;
-use crate::response::{index_page_response, response};
+use crate::response::{index_page_response, options_response, response};
 use crate::util::{get_mime_bytes, sanitize_path};
-use compio::buf::{IntoInner, IoBuf, buf_try};
+use compio::buf::{IntoInner, IoBuf};
 use compio::fs::File;
 use compio::io::{AsyncReadAt, AsyncWrite, AsyncWriteExt};
+use http::Method;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -61,6 +62,7 @@ impl RouterHandler {
         context: &ServerContext,
         request_path: &str,
         remaining_path: &str,
+        method: &Method,
     ) -> Result<(), DamasError> {
         let base_root = PathBuf::from(&*self.root);
         let remaining_path = remaining_path.strip_prefix('/').unwrap_or(remaining_path);
@@ -83,15 +85,28 @@ impl RouterHandler {
 
             if !found {
                 if self.is_auto_index {
+                    if method == Method::OPTIONS {
+                        stream
+                            .write_all(options_response())
+                            .await
+                            .0
+                            .map_err(DamasError::Transport)?;
+                        return Ok(());
+                    }
                     let should_visible_path = format!("{}{}", self.matched_path, remaining_path);
                     let response = index_page_response(
                         &context.index_cache,
                         &sanitized_base,
                         &should_visible_path,
+                        method == Method::HEAD,
                     )
                     .instrument(tracing::info_span!("serving_auto_index"))
                     .await;
-                    buf_try!(@try stream.write_all(response).await);
+                    stream
+                        .write_all(response)
+                        .await
+                        .0
+                        .map_err(DamasError::Transport)?;
                     return Ok(());
                 }
                 return Err(DamasError::Forbidden(format!(
@@ -122,22 +137,41 @@ impl RouterHandler {
         let file_size = metadata.len();
         let mime_type = get_mime_bytes(&final_file_path);
 
+        if method == Method::OPTIONS {
+            stream
+                .write_all(options_response())
+                .await
+                .0
+                .map_err(DamasError::Transport)?;
+            return Ok(());
+        }
         let headers = response(&metadata, mime_type, 200);
 
-        buf_try!(@try stream.write_all(headers).await);
+        stream
+            .write_all(headers)
+            .await
+            .0
+            .map_err(DamasError::Transport)?;
+        if method == Method::HEAD {
+            return Ok(());
+        }
         let mut pos = 0;
         let mut file_buffer: Vec<u8> =
             Vec::with_capacity(context.config.performance.file_read_buffer_size);
 
         while pos < file_size {
-            let (read_bytes, returned_file_buffer) =
-                buf_try!(@try file.read_at(file_buffer, pos).await);
+            let (read_bytes, returned_file_buffer) = {
+                let compio::BufResult(result, buffer) = file.read_at(file_buffer, pos).await;
+                (result.map_err(DamasError::Transport)?, buffer)
+            };
             if read_bytes == 0 {
                 break;
             }
 
-            let (_, returned_buffer) =
-                buf_try!(@try stream.write(returned_file_buffer.slice(..read_bytes)).await);
+            let compio::BufResult(result, returned_buffer) = stream
+                .write_all(returned_file_buffer.slice(..read_bytes))
+                .await;
+            result.map_err(DamasError::Transport)?;
             file_buffer = returned_buffer.into_inner();
             pos += read_bytes as u64;
         }

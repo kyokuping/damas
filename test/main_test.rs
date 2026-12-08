@@ -52,6 +52,8 @@ fn test_sanitize_path_encoded() {
 struct RwMock {
     read_buf: &'static [u8],
     write_buf: Vec<u8>,
+    fail_shutdown: bool,
+    fail_write: bool,
 }
 
 impl RwMock {
@@ -59,6 +61,8 @@ impl RwMock {
         RwMock {
             read_buf: read_data,
             write_buf: Vec::new(),
+            fail_shutdown: false,
+            fail_write: false,
         }
     }
 }
@@ -75,6 +79,11 @@ impl AsyncRead for RwMock {
 
 impl AsyncWrite for RwMock {
     async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
+        if self.fail_write {
+            self.fail_write = false;
+            self.write_buf.extend_from_slice(b"HTTP/");
+            return BufResult(Err(std::io::Error::other("write failed")), buf);
+        }
         self.write_buf.write(buf).await
     }
 
@@ -83,6 +92,9 @@ impl AsyncWrite for RwMock {
     }
 
     async fn shutdown(&mut self) -> std::io::Result<()> {
+        if self.fail_shutdown {
+            return Err(std::io::Error::other("shutdown failed"));
+        }
         self.write_buf.shutdown().await
     }
 }
@@ -422,4 +434,215 @@ fn test_sanitize_path_all_cases() {
         let expected_path = expected.map(PathBuf::from);
         assert_eq!(result, expected_path, "Failed on input: {}", input);
     }
+}
+
+const ALLOW: &str = "Allow: GET, HEAD, OPTIONS\r\n";
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    context: ServerContext,
+    registry: ErrorRegistry,
+}
+
+async fn fixture(autoindex: bool) -> Fixture {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("file.txt"), "hello world").unwrap();
+    std::fs::write(dir.path().join("big.bin"), vec![b'x'; 20_000]).unwrap();
+    std::fs::create_dir(dir.path().join("empty")).unwrap();
+    let root = dir.path().to_path_buf();
+    let (config, router, registry) = create_mock_context(|c| {
+        c.server.locations = vec![LocationConfig {
+            path: PathBuf::from("/"),
+            ty: Some(LocationConfigType::Prefix),
+            root,
+            autoindex,
+            index: vec![],
+        }];
+    })
+    .await;
+    let context = ServerContext::new(
+        config,
+        router,
+        registry.clone(),
+        IndexCache::new(&JINJA_ENV, 10),
+    );
+    Fixture {
+        _dir: dir,
+        context,
+        registry,
+    }
+}
+
+/// Bytes the server would put on the wire, mirroring `handle_connection`.
+async fn wire(f: &Fixture, raw: &'static [u8]) -> Vec<u8> {
+    let mut stream = RwMock::new(raw);
+    damas::server::handle_connection(&mut stream, f.context.clone()).await;
+    stream.write_buf
+}
+
+fn split(response: &[u8]) -> (String, &[u8]) {
+    let end = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("response has no header terminator")
+        + 4;
+    (
+        String::from_utf8_lossy(&response[..end]).into_owned(),
+        &response[end..],
+    )
+}
+
+/// HEAD must equal GET minus the body (RFC 9110 §9.3.2).
+async fn assert_head_matches_get(f: &Fixture, get: &'static [u8], head: &'static [u8]) {
+    let get = wire(f, get).await;
+    let head = wire(f, head).await;
+    let (get_headers, get_body) = split(&get);
+    let (head_headers, head_body) = split(&head);
+    assert!(!get_body.is_empty(), "GET should have a body");
+    assert_eq!(head_headers, get_headers);
+    assert!(head_body.is_empty(), "HEAD must not send a body");
+}
+
+#[compio::test]
+async fn test_head_file_matches_get() {
+    let f = fixture(false).await;
+    assert_head_matches_get(
+        &f,
+        b"GET /file.txt HTTP/1.1\r\n\r\n",
+        b"HEAD /file.txt HTTP/1.1\r\n\r\n",
+    )
+    .await;
+    let head = wire(&f, b"HEAD /file.txt HTTP/1.1\r\n\r\n").await;
+    assert!(String::from_utf8_lossy(&head).contains("Content-Length: 11\r\n"));
+}
+
+#[compio::test]
+async fn test_head_large_file_sends_no_body() {
+    let f = fixture(false).await;
+    let head = wire(&f, b"HEAD /big.bin HTTP/1.1\r\n\r\n").await;
+    let (headers, body) = split(&head);
+    assert!(headers.contains("Content-Length: 20000\r\n"));
+    assert!(body.is_empty());
+}
+
+#[compio::test]
+async fn test_head_autoindex_matches_get() {
+    let f = fixture(true).await;
+    assert_head_matches_get(&f, b"GET / HTTP/1.1\r\n\r\n", b"HEAD / HTTP/1.1\r\n\r\n").await;
+}
+
+#[compio::test]
+async fn test_head_not_found_matches_get() {
+    let f = fixture(false).await;
+    assert_head_matches_get(
+        &f,
+        b"GET /missing HTTP/1.1\r\n\r\n",
+        b"HEAD /missing HTTP/1.1\r\n\r\n",
+    )
+    .await;
+    let head = wire(&f, b"HEAD /missing HTTP/1.1\r\n\r\n").await;
+    assert!(head.starts_with(b"HTTP/1.1 404 Not Found\r\n"));
+}
+
+#[compio::test]
+async fn test_head_forbidden_matches_get() {
+    let f = fixture(false).await;
+    assert_head_matches_get(
+        &f,
+        b"GET /empty HTTP/1.1\r\n\r\n",
+        b"HEAD /empty HTTP/1.1\r\n\r\n",
+    )
+    .await;
+    let head = wire(&f, b"HEAD /empty HTTP/1.1\r\n\r\n").await;
+    assert!(head.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
+}
+
+#[compio::test]
+async fn test_head_malformed_request_is_bad_request() {
+    let f = fixture(false).await;
+    let mut stream = RwMock::new(b"HEAD HTTP/1.1\r\n\r\n");
+    let error = handle_request(&mut stream, &f.context).await.unwrap_err();
+    assert_eq!(error.status_code(), 400);
+}
+
+#[compio::test]
+async fn test_options_responds_with_allow() {
+    let f = fixture(true).await;
+    let expected = format!("HTTP/1.1 204 No Content\r\n{ALLOW}Connection: close\r\n\r\n");
+    for raw in [
+        b"OPTIONS * HTTP/1.1\r\n\r\n".as_slice(),
+        b"OPTIONS /file.txt HTTP/1.1\r\n\r\n".as_slice(),
+        b"OPTIONS / HTTP/1.1\r\n\r\n".as_slice(),
+    ] {
+        let mut stream = RwMock::new(raw);
+        handle_request(&mut stream, &f.context).await.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&stream.write_buf),
+            expected,
+            "request: {}",
+            String::from_utf8_lossy(raw)
+        );
+    }
+}
+
+#[compio::test]
+async fn test_options_missing_resource_is_not_found() {
+    let f = fixture(false).await;
+    let mut stream = RwMock::new(b"OPTIONS /missing HTTP/1.1\r\n\r\n");
+    let error = handle_request(&mut stream, &f.context).await.unwrap_err();
+    assert_eq!(error.status_code(), 404);
+    assert!(stream.write_buf.is_empty());
+}
+
+#[compio::test]
+async fn test_unsupported_method_lists_allow() {
+    let f = fixture(false).await;
+    for raw in [
+        b"POST /file.txt HTTP/1.1\r\n\r\n".as_slice(),
+        b"DELETE /file.txt HTTP/1.1\r\n\r\n".as_slice(),
+    ] {
+        let mut stream = RwMock::new(raw);
+        let error = handle_request(&mut stream, &f.context).await.unwrap_err();
+        assert_eq!(error.status_code(), 405);
+        let response = damas::response::error_response(&f.registry, &error, false).await;
+        let (headers, _) = split(&response);
+        assert!(headers.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+        assert!(headers.contains(ALLOW), "missing Allow in: {headers}");
+    }
+}
+
+#[compio::test]
+async fn test_allow_only_on_405() {
+    let f = fixture(false).await;
+    let not_found = wire(&f, b"GET /missing HTTP/1.1\r\n\r\n").await;
+    assert!(!String::from_utf8_lossy(&not_found).contains("Allow:"));
+}
+
+#[compio::test]
+async fn test_head_invalid_header_has_no_body() {
+    let f = fixture(false).await;
+    let response = wire(&f, b"HEAD /file.txt HTTP/1.1\r\nBad Header: x\r\n\r\n").await;
+    let (headers, body) = split(&response);
+    assert!(headers.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+    assert!(body.is_empty());
+}
+
+#[compio::test]
+async fn test_head_shutdown_failure_does_not_append_error() {
+    let f = fixture(false).await;
+    let raw = b"HEAD /file.txt HTTP/1.1\r\n\r\n";
+    let expected = wire(&f, raw).await;
+    let mut stream = RwMock::new(raw);
+    stream.fail_shutdown = true;
+    damas::server::handle_connection(&mut stream, f.context.clone()).await;
+    assert_eq!(stream.write_buf, expected);
+}
+
+#[compio::test]
+async fn test_head_partial_write_failure_does_not_append_error() {
+    let f = fixture(false).await;
+    let mut stream = RwMock::new(b"HEAD /file.txt HTTP/1.1\r\n\r\n");
+    stream.fail_write = true;
+    damas::server::handle_connection(&mut stream, f.context.clone()).await;
+    assert_eq!(stream.write_buf, b"HTTP/");
 }
