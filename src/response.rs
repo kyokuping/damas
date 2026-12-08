@@ -14,13 +14,7 @@ pub fn options_response() -> Bytes {
     ))
 }
 
-fn build_http_response(
-    status: u16,
-    mime: &str,
-    body: Bytes,
-    keep_alive: bool,
-    head_only: bool,
-) -> Bytes {
+fn build_http_response(status: u16, mime: &str, body: Bytes, head_only: bool) -> Bytes {
     let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let reason = status_code.canonical_reason().unwrap_or("Unknown Error");
 
@@ -31,12 +25,11 @@ fn build_http_response(
         "HTTP/1.1 {} {}\r\n\
             Content-Type: {}\r\n\
             Content-Length: {}\r\n\
-            Connection: {}\r\n{}\r\n",
+            Connection: close\r\n{}\r\n",
         status,
         reason,
         mime,
         body.len(),
-        if keep_alive { "keep-alive" } else { "close" },
         if status == 405 { ALLOW_HEADER } else { "" }
     )
     .ok();
@@ -59,7 +52,7 @@ pub fn response(metadata: &Metadata, mime: &str, status: u16) -> Bytes {
         "HTTP/1.1 {} {}\r\n\
             Content-Type: {}\r\n\
             Content-Length: {}\r\n\
-            Connection: keep-alive\r\n\r\n",
+            Connection: close\r\n\r\n",
         status,
         reason,
         mime,
@@ -86,7 +79,7 @@ pub async fn error_response(
     let status = error.status_code();
     let body = registry.resolve(status).await;
     let mime = "text/html; charset=utf-8";
-    build_http_response(status, mime, body, false, head_only)
+    build_http_response(status, mime, body, head_only)
 }
 
 pub async fn index_page_response(
@@ -103,7 +96,7 @@ pub async fn index_page_response(
         });
 
     let mime = "text/html; charset=utf-8";
-    build_http_response(200, mime, index, true, head_only)
+    build_http_response(200, mime, index, head_only)
 }
 
 #[cfg(test)]
@@ -169,7 +162,7 @@ mod tests {
         assert!(res_str.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(res_str.contains("Content-Type: text/plain\r\n"));
         assert!(res_str.contains("Content-Length: 0\r\n"));
-        assert!(res_str.contains("Connection: keep-alive\r\n\r\n"));
+        assert!(res_str.contains("Connection: close\r\n\r\n"));
     }
 
     #[compio::test]
@@ -216,8 +209,8 @@ mod tests {
     #[test]
     fn test_build_http_response_head_only_keeps_length_drops_body() {
         let body = Bytes::from("<html>hi</html>");
-        let full = build_http_response(200, "text/html", body.clone(), true, false);
-        let head = build_http_response(200, "text/html", body.clone(), true, true);
+        let full = build_http_response(200, "text/html", body.clone(), false);
+        let head = build_http_response(200, "text/html", body.clone(), true);
         assert!(full.ends_with(&body));
         assert!(head.ends_with(b"\r\n\r\n"));
         assert!(String::from_utf8_lossy(&head).contains("Content-Length: 15\r\n"));
@@ -226,10 +219,10 @@ mod tests {
 
     #[test]
     fn test_allow_header_only_on_405() {
-        let res = build_http_response(405, "text/html", Bytes::new(), false, false);
+        let res = build_http_response(405, "text/html", Bytes::new(), false);
         assert!(String::from_utf8_lossy(&res).contains("Allow: GET, HEAD, OPTIONS\r\n"));
         for status in [200, 404, 500] {
-            let res = build_http_response(status, "text/html", Bytes::new(), false, false);
+            let res = build_http_response(status, "text/html", Bytes::new(), false);
             assert!(
                 !String::from_utf8_lossy(&res).contains("Allow:"),
                 "{status}"
