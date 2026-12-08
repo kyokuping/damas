@@ -2,11 +2,12 @@ use crate::Config;
 use crate::ServerContext;
 use crate::config::LocationConfigType;
 use crate::error::DamasError;
-use crate::response::{index_page_response, response};
+use crate::response::{index_page_response, options_response, response};
 use crate::util::{get_mime_bytes, sanitize_path};
 use compio::buf::{IntoInner, IoBuf, buf_try};
 use compio::fs::File;
 use compio::io::{AsyncReadAt, AsyncWrite, AsyncWriteExt};
+use http::Method;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -61,6 +62,7 @@ impl RouterHandler {
         context: &ServerContext,
         request_path: &str,
         remaining_path: &str,
+        method: &Method,
     ) -> Result<(), DamasError> {
         let base_root = PathBuf::from(&*self.root);
         let remaining_path = remaining_path.strip_prefix('/').unwrap_or(remaining_path);
@@ -83,11 +85,16 @@ impl RouterHandler {
 
             if !found {
                 if self.is_auto_index {
+                    if method == Method::OPTIONS {
+                        buf_try!(@try stream.write_all(options_response()).await);
+                        return Ok(());
+                    }
                     let should_visible_path = format!("{}{}", self.matched_path, remaining_path);
                     let response = index_page_response(
                         &context.index_cache,
                         &sanitized_base,
                         &should_visible_path,
+                        method == Method::HEAD,
                     )
                     .instrument(tracing::info_span!("serving_auto_index"))
                     .await;
@@ -122,9 +129,16 @@ impl RouterHandler {
         let file_size = metadata.len();
         let mime_type = get_mime_bytes(&final_file_path);
 
+        if method == Method::OPTIONS {
+            buf_try!(@try stream.write_all(options_response()).await);
+            return Ok(());
+        }
         let headers = response(&metadata, mime_type, 200);
 
         buf_try!(@try stream.write_all(headers).await);
+        if method == Method::HEAD {
+            return Ok(());
+        }
         let mut pos = 0;
         let mut file_buffer: Vec<u8> =
             Vec::with_capacity(context.config.performance.file_read_buffer_size);

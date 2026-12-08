@@ -1,7 +1,9 @@
 use crate::ServerContext;
 use crate::error::DamasError;
+use crate::response::{error_response, options_response};
 use compio::buf::buf_try;
-use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use http::Method;
 use miette::NamedSource;
 
 pub async fn handle_request<T: AsyncRead + AsyncWrite>(
@@ -60,34 +62,40 @@ pub async fn handle_request<T: AsyncRead + AsyncWrite>(
         }
     }
 
-    if request.method != Some("GET") {
-        return Err(DamasError::MethodNotAllowed(format!(
-            "Unsupported HTTP method: {}",
-            request.method.unwrap_or("UNKNOWN")
-        )));
-    }
-    if let Some(path_str) = request.path {
-        let (matched_handler, remaining_path) = match context.router.search(path_str) {
-            Some(res) => {
-                tracing::info!("Found matching route for path: {}", path_str);
-                res
-            }
-            None => {
-                return Err(DamasError::NotFound(format!(
-                    "No matching route found for path: {}",
-                    path_str
-                )));
-            }
-        };
-
+    let method = match request.method {
+        Some("GET") => Method::GET,
+        Some("HEAD") => Method::HEAD,
+        Some("OPTIONS") => Method::OPTIONS,
+        _ => {
+            return Err(DamasError::MethodNotAllowed(format!(
+                "Unsupported HTTP method: {}",
+                request.method.unwrap_or("UNKNOWN")
+            )));
+        }
+    };
+    let result = async {
+        let path_str = request.path.unwrap_or("/");
+        if method == Method::OPTIONS && path_str == "*" {
+            buf_try!(@try stream.write_all(options_response()).await);
+            return Ok(());
+        }
+        let (matched_handler, remaining_path) =
+            context.router.search(path_str).ok_or_else(|| {
+                DamasError::NotFound(format!("No matching route found for path: {}", path_str))
+            })?;
         matched_handler
-            .handle_request(stream, context, path_str, remaining_path)
-            .await?;
-
-        stream.shutdown().await.map_err(|e| {
-            tracing::error!("TLS shutdown error: {:?}", e);
-            e
-        })?;
+            .handle_request(stream, context, path_str, remaining_path, &method)
+            .await
     }
+    .await;
+    match result {
+        // HEAD responses never carry a body, errors included.
+        Err(error) if method == Method::HEAD => {
+            let response = error_response(&context.error_registry, &error, true).await;
+            buf_try!(@try stream.write_all(response).await);
+        }
+        other => other?,
+    }
+    stream.shutdown().await?;
     Ok(())
 }

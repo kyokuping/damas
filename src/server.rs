@@ -126,7 +126,7 @@ async fn handle_connection<T: AsyncRead + AsyncWrite>(mut stream: T, context: Se
         .instrument(Span::current())
         .await
     {
-        let response = error_response(&context.error_registry, &e).await;
+        let response = error_response(&context.error_registry, &e, false).await;
         let buf_res = stream.write_all(response).await;
         if let Err(e) = buf_res.0 {
             tracing::error!("failed to write error response: {}", e);
