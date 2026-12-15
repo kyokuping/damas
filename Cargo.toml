@@ -12,7 +12,7 @@ http = "1.4.0"
 httparse = "1.10.1"
 knus = "3.3.1"
 miette = { version = "7.6.0", features = ["fancy"] }
-minijinja = "2.15.1"
+minijinja = "3.1.0"
 moka = { version = "0.12.13" , features = ["future"]}
 once_cell = "1.21.3"
 rustls = { version = "0.23.48", default-features = false }
